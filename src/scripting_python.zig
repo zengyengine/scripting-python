@@ -375,7 +375,11 @@ fn invokePythonScript(raw: *anyopaque, script_id: u64, fn_name: []const u8, arg:
     defer st.allocator.free(fn_z);
 
     const fn_ref = c.py_getdict(mod, c.py_name(fn_z.ptr));
-    if (fn_ref == null) return .{ .ok = false, .error_message = "python function not found" };
+    if (fn_ref == null) {
+        var result: scripting_host.ScriptResult = .{ .ok = false, .error_message = "python function not found" };
+        if (comptime @hasField(scripting_host.ScriptResult, "missing_function")) result.missing_function = true;
+        return result;
+    }
 
     const arg_slot = c.py_pushtmp();
     defer c.py_pop();

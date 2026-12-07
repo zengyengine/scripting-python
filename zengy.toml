@@ -1,0 +1,5 @@
+name = "scripting-python"
+[integration]
+registration = "static"
+module = "scripting_python"
+entry = "module"
