@@ -1,0 +1,7 @@
+name = "scripting-python"
+version = "0.1.0"
+engine = "0.3.0"
+[integration]
+registration = "static"
+module = "scripting_python"
+entry = "module"
