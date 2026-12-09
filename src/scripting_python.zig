@@ -493,6 +493,8 @@ pub const vtable = scripting_host.RuntimeProviderVTable{
     .has_function = hasPythonFunction,
     .export_state = exportPythonState,
     .import_state = importPythonState,
+    .generate_typings = api_bridge.generateTypings,
+    .free_typings = api_bridge.freeTypings,
 };
 
 const PythonModuleHandle = struct {

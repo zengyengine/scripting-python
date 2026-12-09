@@ -514,7 +514,7 @@ pub fn install(state: *State, zengy_mod: c.py_Ref) !void {
 
 // ------------------------------------------------------------------ typings (.pyi)
 
-pub const TypingFile = struct { path: []u8, content: []u8 };
+pub const TypingFile = scripting_host.TypingFile;
 
 fn writePyType(w: *std.Io.Writer, t: api.TypeDesc) !void {
     switch (t) {
@@ -621,6 +621,14 @@ fn generateStub(allocator: std.mem.Allocator, namespace: []const u8, entries: []
     return aw.toOwnedSlice();
 }
 
+/// Hand-bound natives that are not described by registry descriptors (`zengy.log`, `zengy.input`,
+/// `zengy.Key`). They ship with the provider so one command yields complete stubs.
+const static_stubs = [_]struct { path: []const u8, content: []const u8 }{
+    .{ .path = "zengy/__init__.pyi", .content = @embedFile("stubs/core.pyi") },
+    .{ .path = "zengy/input.pyi", .content = @embedFile("stubs/input.pyi") },
+    .{ .path = "zengy/Key.pyi", .content = @embedFile("stubs/Key.pyi") },
+};
+
 /// Generates one `.pyi` stub per registered namespace from the same descriptors the bridge
 /// validates against. Output is deterministic (sorted by qualified name). Free with `freeTypings`.
 pub fn generateTypings(allocator: std.mem.Allocator, registry: *const api.ApiRegistry) ![]TypingFile {
@@ -643,6 +651,16 @@ pub fn generateTypings(allocator: std.mem.Allocator, registry: *const api.ApiReg
         const path = try std.fmt.allocPrint(allocator, "zengy/{s}.pyi", .{short});
         errdefer allocator.free(path);
         const content = try generateStub(allocator, namespace, entries);
+        errdefer allocator.free(content);
+        try files.append(allocator, .{ .path = path, .content = content });
+    }
+    for (static_stubs) |stub| {
+        for (files.items) |existing| {
+            if (std.mem.eql(u8, existing.path, stub.path)) return error.TypingPathConflict;
+        }
+        const path = try allocator.dupe(u8, stub.path);
+        errdefer allocator.free(path);
+        const content = try allocator.dupe(u8, stub.content);
         errdefer allocator.free(content);
         try files.append(allocator, .{ .path = path, .content = content });
     }

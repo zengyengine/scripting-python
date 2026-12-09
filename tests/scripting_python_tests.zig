@@ -417,6 +417,29 @@ test "generated typings match the registry, are deterministic and cover external
         has_engine = true;
     };
     try testing.expect(has_engine);
+    // Hand-bound natives ship as static stubs from the same command.
+    var has_core = false;
+    for (first) |f| if (std.mem.eql(u8, f.path, "zengy/__init__.pyi")) {
+        has_core = true;
+    };
+    try testing.expect(has_core);
+}
+
+test "the host collects typings through the provider hook, so the CLI needs no Python knowledge" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+
+    const out = try host.generateTypings(testing.allocator);
+    defer host.freeTypings(testing.allocator, out);
+    try testing.expectEqual(@as(usize, 1), out.len);
+    try testing.expectEqualStrings("python", out[0].language_id);
+    var found = false;
+    for (out[0].files) |f| if (std.mem.eql(u8, f.path, "zengy/stam.pyi")) {
+        found = true;
+    };
+    try testing.expect(found);
 }
 
 test "thousands of API calls from Python do not leak" {
