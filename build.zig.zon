@@ -5,10 +5,10 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zengy = .{
-            .url = "https://github.com/zengyengine/zengy/archive/1d3eb33cf47b7f06c29864e47dd2011ee73fe922.tar.gz",
-            .hash = "zengy-0.3.0-QXZEGhNQXwONayNs8ZGlqCs5HwBZmsakFdNP6ceOIqNs",
+            .url = "https://github.com/zengyengine/zengy/archive/214ac97e57144cd84a1d4f6b9bc7833542e7b48d.tar.gz",
+            .hash = "zengy-0.3.0-QXZEGoIdZgNO5xUlOmELJ7kscgvLSq2PfAugEZfK3fiP",
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "zengy.toml", "src", "tests", "README.md", "LICENSE", "third_party", "typings" },
+    .paths = .{ "build.zig", "build.zig.zon", "zengy.toml", "src", "tests", "README.md", "LICENSE", "third_party" },
 }

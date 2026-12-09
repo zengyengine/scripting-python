@@ -18,6 +18,12 @@ const engine = @import("engine");
 const scripting_host = @import("scripting_host");
 const c = @import("pocketpy_c");
 
+/// Generic bridge to the SDK scripting API registry and generated `.pyi` typings.
+pub const api_bridge = @import("api_bridge.zig");
+pub const generateTypings = api_bridge.generateTypings;
+pub const freeTypings = api_bridge.freeTypings;
+pub const TypingFile = api_bridge.TypingFile;
+
 pub const MODULE_OWNER_ID: u64 = 2021;
 
 /// PocketPy VM slots: index 0 is the default VM, so runtimes use 1..15.
@@ -205,6 +211,8 @@ const PythonRuntimeState = struct {
     /// Storage for the last error message returned in `ScriptResult`.
     last_error: [512]u8 = undefined,
     last_error_len: usize = 0,
+    /// Generic API bridge state (generated namespace modules, event subscriptions).
+    api: api_bridge.State,
 };
 
 /// Copies the pending PocketPy exception into the runtime error buffer and clears it.
@@ -311,6 +319,18 @@ fn createPythonRuntime(allocator: std.mem.Allocator, bridge: *scripting_host.Scr
     const key_mod = c.py_newmodule("zengy.Key");
     populateKeyModule(key_mod);
 
+    const st = try allocator.create(PythonRuntimeState);
+    errdefer allocator.destroy(st);
+    st.* = .{
+        .allocator = allocator,
+        .vm_index = idx,
+        .bridge = bridge,
+        .modules = .empty,
+        .next_mod_id = 1,
+        .api = .{ .allocator = allocator, .vm_index = idx, .bridge = bridge },
+    };
+    errdefer st.api.deinit();
+
     const zengy_mod = c.py_newmodule("zengy");
     setIntConst(zengy_mod, "__bridge", @intCast(@intFromPtr(bridge)));
     c.py_bindfunc(zengy_mod, "log", engineLog);
@@ -321,15 +341,8 @@ fn createPythonRuntime(allocator: std.mem.Allocator, bridge: *scripting_host.Scr
     c.py_bindfunc(zengy_mod, "clear_draw_queue", engineClearDrawQueue);
     c.py_setdict(zengy_mod, c.py_name("input"), input_mod);
     c.py_setdict(zengy_mod, c.py_name("Key"), key_mod);
-
-    const st = try allocator.create(PythonRuntimeState);
-    st.* = .{
-        .allocator = allocator,
-        .vm_index = idx,
-        .bridge = bridge,
-        .modules = .empty,
-        .next_mod_id = 1,
-    };
+    // Every namespace registered in the SDK API registry becomes `zengy.<namespace>`.
+    try api_bridge.install(&st.api, zengy_mod);
     return st;
 }
 
@@ -337,7 +350,10 @@ fn loadPythonScript(raw: *anyopaque, source_name: []const u8, source: []const u8
     const st: *PythonRuntimeState = @ptrCast(@alignCast(raw));
     c.py_switchvm(st.vm_index);
 
+    // Consume the id up front: a failed load still creates the module name inside the VM, so
+    // reusing the id would abort on the next load ("module already exists").
     const id = st.next_mod_id;
+    st.next_mod_id += 1;
     const mod_name = try std.fmt.allocPrintSentinel(st.allocator, "zengy_script_{d}", .{id}, 0);
     errdefer st.allocator.free(mod_name);
 
@@ -347,6 +363,9 @@ fn loadPythonScript(raw: *anyopaque, source_name: []const u8, source: []const u8
     const file_z = try std.fmt.allocPrintSentinel(st.allocator, "{s}", .{if (source_name.len > 0) source_name else "<script>"}, 0);
     defer st.allocator.free(file_z);
 
+    // Pick up namespaces registered since the runtime started (new packages, reloads).
+    if (c.py_getmodule("zengy")) |zengy_mod| api_bridge.refresh(&st.api, zengy_mod) catch {};
+
     const mod = c.py_newmodule(mod_name.ptr);
     if (!c.py_exec(src_z.ptr, file_z.ptr, c.EXEC_MODE, mod)) {
         const err_msg = captureError(st);
@@ -355,7 +374,6 @@ fn loadPythonScript(raw: *anyopaque, source_name: []const u8, source: []const u8
     }
 
     try st.modules.put(st.allocator, id, mod_name);
-    st.next_mod_id += 1;
     return id;
 }
 
@@ -412,11 +430,58 @@ fn destroyPythonRuntime(raw: *anyopaque, allocator: std.mem.Allocator) void {
     var it = st.modules.valueIterator();
     while (it.next()) |name| st.allocator.free(name.*);
     st.modules.deinit(st.allocator);
+    st.api.deinit();
 
     c.py_switchvm(st.vm_index);
     c.py_resetvm();
     releaseVmIndex(st.vm_index);
     allocator.destroy(st);
+}
+
+fn hasPythonFunction(raw: *anyopaque, script_id: u64, fn_name: []const u8) bool {
+    const st: *PythonRuntimeState = @ptrCast(@alignCast(raw));
+    c.py_switchvm(st.vm_index);
+    const mod_name = st.modules.get(script_id) orelse return false;
+    const mod = c.py_getmodule(mod_name.ptr) orelse return false;
+    var buf: [128]u8 = undefined;
+    const fn_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{fn_name}, 0) catch return false;
+    return c.py_getdict(mod, c.py_name(fn_z.ptr)) != null;
+}
+
+/// Calls the script's optional `export_state()`; it must return a `str` (or None for no state).
+fn exportPythonState(raw: *anyopaque, script_id: u64, allocator: std.mem.Allocator) anyerror!?[]u8 {
+    const st: *PythonRuntimeState = @ptrCast(@alignCast(raw));
+    c.py_switchvm(st.vm_index);
+    const mod_name = st.modules.get(script_id) orelse return error.ScriptNotFound;
+    const mod = c.py_getmodule(mod_name.ptr) orelse return error.ScriptNotFound;
+    const fn_ref = c.py_getdict(mod, c.py_name("export_state")) orelse return null;
+    if (!c.py_call(fn_ref, 0, null)) {
+        _ = captureError(st);
+        return error.StateExportFailed;
+    }
+    const result = c.py_retval();
+    if (c.py_isnone(result)) return null;
+    if (!c.py_isstr(result)) return error.StateExportNotString;
+    var n: c_int = 0;
+    const p = c.py_tostrn(result, &n);
+    return try allocator.dupe(u8, p[0..@intCast(n)]);
+}
+
+/// Calls the new script's `import_state(schema, data)`. Raising in Python rejects the reload.
+fn importPythonState(raw: *anyopaque, script_id: u64, schema: []const u8, bytes: []const u8) anyerror!void {
+    const st: *PythonRuntimeState = @ptrCast(@alignCast(raw));
+    c.py_switchvm(st.vm_index);
+    const mod_name = st.modules.get(script_id) orelse return error.ScriptNotFound;
+    const mod = c.py_getmodule(mod_name.ptr) orelse return error.ScriptNotFound;
+    const fn_ref = c.py_getdict(mod, c.py_name("import_state")) orelse return error.StateSchemaMismatch;
+    const args = [_]c.py_TValue{ undefined, undefined };
+    var argv = args;
+    c.py_newstrv(&argv[0], .{ .data = schema.ptr, .size = @intCast(schema.len) });
+    c.py_newstrv(&argv[1], .{ .data = bytes.ptr, .size = @intCast(bytes.len) });
+    if (!c.py_call(fn_ref, 2, &argv[0])) {
+        _ = captureError(st);
+        return error.StateSchemaMismatch;
+    }
 }
 
 pub const vtable = scripting_host.RuntimeProviderVTable{
@@ -425,6 +490,11 @@ pub const vtable = scripting_host.RuntimeProviderVTable{
     .invoke = invokePythonScript,
     .unload = unloadPythonScript,
     .destroy = destroyPythonRuntime,
+    .has_function = hasPythonFunction,
+    .export_state = exportPythonState,
+    .import_state = importPythonState,
+    .generate_typings = api_bridge.generateTypings,
+    .free_typings = api_bridge.freeTypings,
 };
 
 const PythonModuleHandle = struct {
@@ -461,7 +531,7 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = "official.script.python",
-            .version = "0.2.0",
+            .version = "0.3.0",
             .provides_capabilities = &.{"engine.script.runtime.python/1"},
             .required_capabilities = &.{"engine.script.host/1"},
         },
