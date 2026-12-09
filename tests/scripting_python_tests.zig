@@ -115,3 +115,322 @@ test "import zengy, submodules (input, Key), is_alive, and 0-arg hooks work" {
     try testing.expectEqual(@as(usize, 1), q.rects.items.len);
     try testing.expect(app.diagnostics.count() >= 1);
 }
+
+// ---------------------------------------------------------------- generic API bridge
+
+const api = scripting_host.api;
+
+const Mood = enum(u8) {
+    calm,
+    angry,
+    pub const script_namespace = "stam";
+};
+
+const Reading = struct {
+    current: f32,
+    mood: Mood,
+    pub const script_namespace = "stam";
+};
+
+fn heal(ctx: *api.CallContext, who: engine.EntityHandle, amount: f32, mood: Mood) !f32 {
+    if (amount < 0) return ctx.fail(.handler_failed, "negative heal {d}", .{amount});
+    _ = who;
+    return if (mood == .angry) amount * 2 else amount;
+}
+
+fn readings(ctx: *api.CallContext, count: u32) ![]const Reading {
+    const out = try ctx.arena.alloc(Reading, count);
+    for (out, 0..) |*r, i| r.* = .{ .current = @floatFromInt(i), .mood = .angry };
+    return out;
+}
+
+fn describe(_: *api.CallContext, r: Reading) !f32 {
+    return r.current;
+}
+
+fn greet(ctx: *api.CallContext, name: ?[]const u8) ![]const u8 {
+    return std.fmt.allocPrint(ctx.arena, "hi {s}", .{name orelse "nobody"});
+}
+
+fn origin(_: *api.CallContext) ![3]f32 {
+    return .{ 1, 2, 3 };
+}
+
+const stamina_functions = [_]api.FunctionDesc{
+    api.functionFrom("stam", "heal", heal, .{ .param_names = &.{ "who", "amount", "mood" }, .access = .write, .doc = "Heals an entity." }),
+    api.functionFrom("stam", "readings", readings, .{ .param_names = &.{"count"} }),
+    api.functionFrom("stam", "describe", describe, .{ .param_names = &.{"reading"} }),
+    api.functionFrom("stam", "greet", greet, .{ .param_names = &.{"name"} }),
+    api.functionFrom("stam", "origin", origin, .{ .param_names = &.{} }),
+};
+
+const spent_payload = api.RecordDesc{
+    .namespace = "stam",
+    .name = "Spent",
+    .fields = &.{ .{ .name = "amount", .type = .float }, .{ .name = "who", .type = .entity } },
+};
+
+fn decodeSpent(arena: std.mem.Allocator, payload: []const u8, entity: u64) anyerror!api.Value {
+    const fields = try arena.alloc(api.Value, 2);
+    fields[0] = .{ .float = try std.fmt.parseFloat(f64, payload) };
+    fields[1] = .{ .entity = entity };
+    return .{ .record = fields };
+}
+
+const stamina_owner: u64 = 8001;
+
+fn registerStaminaPackage(app: *engine.App) !void {
+    const registry = app.resources.get(api.ApiRegistry).?;
+    const schema = try app.types.registerSchema("stam", "Stamina", 1, .blittable, &.{
+        .{ .name = "current", .field_type = .f32_t },
+        .{ .name = "max", .field_type = .f32_t },
+    });
+    _ = try app.world.registerDynamicComponent("stam.Stamina", schema.byte_size);
+    try registry.register(stamina_owner, .{
+        .enums = &.{api.enumDescOf(Mood)},
+        .records = &.{ api.recordDescOf(Reading), &spent_payload },
+        .components = &.{.{ .namespace = "stam", .name = "Stamina" }},
+        .functions = &stamina_functions,
+        .events = &.{.{ .namespace = "stam", .name = "spent", .payload = .{ .record = &spent_payload }, .decode = decodeSpent }},
+    });
+}
+
+fn setupApp(app: *engine.App) !*scripting_host.ScriptingHost {
+    try app.registerModule(scripting_host.module());
+    try app.registerModule(scripting_python.module());
+    try app.initialize();
+    return app.resources.get(scripting_host.ScriptingHost).?;
+}
+
+test "a package registered after startup is reachable from Python without provider edits" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+
+    const who = try app.world.spawn();
+    var source_buf: [1024]u8 = undefined;
+    const source = try std.fmt.bufPrint(&source_buf,
+        \\import zengy
+        \\from zengy import stam
+        \\WHO = {d}
+        \\def check(arg):
+        \\    assert stam.heal(WHO, 5, stam.Mood.angry) == 10.0
+        \\    assert stam.heal(WHO, 3, 0) == 3.0
+        \\    assert stam.greet() == "hi nobody"
+        \\    assert stam.greet("bo") == "hi bo"
+        \\    assert stam.origin() == (1.0, 2.0, 3.0)
+        \\    rs = stam.readings(3)
+        \\    assert len(rs) == 3
+        \\    assert rs[2]["current"] == 2.0 and rs[2]["mood"] == stam.Mood.angry
+        \\    assert stam.describe({{"current": 4.5, "mood": 0}}) == 4.5
+        \\    assert stam.Mood.calm == 0 and stam.Mood.angry == 1
+    , .{@as(i64, @bitCast(who.toU64()))});
+    const mod = try host.loadScript(0, "pkg.py", source);
+    const result = host.invokeScript(mod, "check", "");
+    if (!result.ok) std.debug.print("python error: {s}\n", .{result.error_message});
+    try testing.expect(result.ok);
+}
+
+test "API failures raise readable Python exceptions with function context" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+
+    const who = try app.world.spawn();
+    var buf: [1536]u8 = undefined;
+    const source = try std.fmt.bufPrint(&buf,
+        \\from zengy import stam
+        \\WHO = {d}
+        \\def expect(fn, kind, needle):
+        \\    try:
+        \\        fn()
+        \\    except Exception as e:
+        \\        msg = str(e)
+        \\        assert needle in msg, msg
+        \\        return
+        \\    raise AssertionError("no exception: " + needle)
+        \\def check(arg):
+        \\    expect(lambda: stam.heal(WHO, -1, 0), 0, "negative heal")
+        \\    expect(lambda: stam.heal(WHO, "x", 0), 0, "expected float")
+        \\    expect(lambda: stam.heal(WHO, 1, 9), 0, "not a member of stam.Mood")
+        \\    expect(lambda: stam.heal(WHO), 0, "arguments")
+        \\    expect(lambda: stam.heal(WHO + 100000, 1, 0), 0, "not alive")
+        \\    expect(lambda: stam.readings(5000), 0, "invalid_result")
+    , .{@as(i64, @bitCast(who.toU64()))});
+    const mod = try host.loadScript(0, "err.py", source);
+    const result = host.invokeScript(mod, "check", "");
+    if (!result.ok) std.debug.print("python error: {s}\n", .{result.error_message});
+    try testing.expect(result.ok);
+}
+
+test "generic component proxy reads and writes reflected fields; events reach Python callbacks" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+
+    const schema = app.types.schemas.get(engine.reflection.TypeRegistry.computeSchemaId("stam", "Stamina", 1)).?;
+    const e = try app.world.spawn();
+    const zero = try testing.allocator.alloc(u8, schema.byte_size);
+    defer testing.allocator.free(zero);
+    @memset(zero, 0);
+    try app.world.setRaw(e, schema.component_type_id, zero);
+
+    var buf: [1536]u8 = undefined;
+    const source = try std.fmt.bufPrint(&buf,
+        \\from zengy import stam
+        \\E = {d}
+        \\seen = []
+        \\def start(arg):
+        \\    s = stam.Stamina(E)
+        \\    assert s.has()
+        \\    s.set("current", 7.5)
+        \\    assert s.get("current") == 7.5
+        \\    stam.on_spent(lambda ev: seen.append(ev["amount"]))
+        \\def check(arg):
+        \\    assert seen == [2.5], seen
+    , .{@as(i64, @bitCast(e.toU64()))});
+    const mod = try host.loadScript(0, "comp.py", source);
+    var r = host.invokeScript(mod, "start", "");
+    if (!r.ok) std.debug.print("python error: {s}\n", .{r.error_message});
+    try testing.expect(r.ok);
+
+    try app.events.post(.{ .name = "stam.spent", .payload = "2.5", .entity_handle = e.toU64() });
+    _ = app.events.drain();
+    r = host.invokeScript(mod, "check", "");
+    if (!r.ok) std.debug.print("python error: {s}\n", .{r.error_message});
+    try testing.expect(r.ok);
+
+    // Unloading the script revokes its subscription: the callback no longer fires.
+    try testing.expect(host.unloadScript(mod));
+    const registry = app.resources.get(api.ApiRegistry).?;
+    try testing.expectEqual(@as(usize, 0), registry.subscriptionCount());
+    try app.events.post(.{ .name = "stam.spent", .payload = "9", .entity_handle = e.toU64() });
+    _ = app.events.drain();
+}
+
+test "unloading the package revokes Python access deterministically" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+
+    const mod = try host.loadScript(0, "revoke.py",
+        \\from zengy import stam
+        \\def call(arg):
+        \\    return stam.greet("x")
+        \\def probe(arg):
+        \\    try:
+        \\        stam.greet("x")
+        \\    except Exception as e:
+        \\        assert "unregistered" in str(e), str(e)
+        \\        return
+        \\    raise AssertionError("revoked function still callable")
+    );
+    try testing.expect(host.invokeScript(mod, "call", "").ok);
+    const registry = app.resources.get(api.ApiRegistry).?;
+    try testing.expect(registry.unregisterByOwner(stamina_owner) > 0);
+    const r = host.invokeScript(mod, "probe", "");
+    if (!r.ok) std.debug.print("python error: {s}\n", .{r.error_message});
+    try testing.expect(r.ok);
+}
+
+test "reload keeps the old module on a Python syntax error and carries declared state" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+
+    const v1 = try host.loadScript(0, "r.py",
+        \\counter = 4
+        \\def update(arg):
+        \\    global counter
+        \\    counter += 1
+        \\def export_state():
+        \\    return "4"
+    );
+    try testing.expect(host.invokeScript(v1, "update", "").ok);
+
+    const broken = host.reloadScript(v1, "r.py", "def update(:", .{});
+    try testing.expectEqual(scripting_host.ReloadStage.load, broken.failed.stage);
+    try testing.expect(host.invokeScript(v1, "update", "").ok);
+
+    const missing = host.reloadScript(v1, "r.py", "def render(arg): pass", .{ .entry_points = &.{"update"} });
+    try testing.expectEqual(scripting_host.ReloadStage.entry_point, missing.failed.stage);
+
+    const mismatch = host.reloadScript(v1, "r.py",
+        \\def update(arg): pass
+        \\def import_state(schema, data):
+        \\    raise ValueError("unknown schema " + schema)
+    , .{ .state_schema = "v9" });
+    try testing.expectEqual(scripting_host.ReloadStage.state_schema, mismatch.failed.stage);
+
+    const ok = host.reloadScript(v1, "r.py",
+        \\restored = None
+        \\def update(arg):
+        \\    assert restored == "4", restored
+        \\def import_state(schema, data):
+        \\    global restored
+        \\    assert schema == "v1"
+        \\    restored = data
+    , .{ .entry_points = &.{"update"}, .state_schema = "v1" });
+    const v2 = ok.ok;
+    try testing.expect(host.invokeScript(v2, "update", "").ok);
+    try testing.expect(!host.invokeScript(v1, "update", "").ok);
+}
+
+test "generated typings match the registry, are deterministic and cover external packages" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    _ = try setupApp(&app);
+    try registerStaminaPackage(&app);
+    const registry = app.resources.get(api.ApiRegistry).?;
+
+    const first = try scripting_python.generateTypings(testing.allocator, registry);
+    defer scripting_python.freeTypings(testing.allocator, first);
+    const second = try scripting_python.generateTypings(testing.allocator, registry);
+    defer scripting_python.freeTypings(testing.allocator, second);
+    try testing.expectEqual(first.len, second.len);
+    for (first, second) |a, b| {
+        try testing.expectEqualStrings(a.path, b.path);
+        try testing.expectEqualStrings(a.content, b.content);
+    }
+
+    var stam: ?[]const u8 = null;
+    for (first) |f| if (std.mem.eql(u8, f.path, "zengy/stam.pyi")) {
+        stam = f.content;
+    };
+    const text = stam.?;
+    try testing.expect(std.mem.indexOf(u8, text, "class Mood:") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "angry: int  # 1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "class Reading(TypedDict):") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "def heal(who: int, amount: float, mood: int) -> float:") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "def greet(name: str | None = None) -> str: ...") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "def readings(count: int) -> list[Reading]: ...") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "def origin() -> tuple[float, float, float]: ...") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "class Stamina:") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "def on_spent(callback: Callable[[Spent], None]) -> int:") != null);
+    // The built-in namespace is described by the same mechanism.
+    var has_engine = false;
+    for (first) |f| if (std.mem.eql(u8, f.path, "zengy/engine.pyi")) {
+        has_engine = true;
+    };
+    try testing.expect(has_engine);
+}
+
+test "thousands of API calls from Python do not leak" {
+    var app = engine.App.init(testing.allocator, .{});
+    defer app.deinit();
+    const host = try setupApp(&app);
+    try registerStaminaPackage(&app);
+    const mod = try host.loadScript(0, "loop.py",
+        \\from zengy import stam
+        \\def run(arg):
+        \\    for i in range(3000):
+        \\        stam.greet("x")
+        \\        stam.readings(8)
+        \\        stam.origin()
+    );
+    try testing.expect(host.invokeScript(mod, "run", "").ok);
+}
