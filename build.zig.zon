@@ -1,12 +1,12 @@
 .{
     .name = .scripting_python,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x27638949c96c4bd,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zengy = .{
-            .url = "https://github.com/zengyengine/zengy/archive/214ac97e57144cd84a1d4f6b9bc7833542e7b48d.tar.gz",
-            .hash = "zengy-0.3.0-QXZEGoIdZgNO5xUlOmELJ7kscgvLSq2PfAugEZfK3fiP",
+            .url = "https://github.com/zengyengine/zengy/archive/160ea68b662d0db84ccbff4069a739f285b156cb.tar.gz",
+            .hash = "zengy-0.4.0-QXZEGvgxlAOIqKjO0r2jvArGzBYvFeZquwIj2TOhyUeW",
             .lazy = true,
         },
     },
